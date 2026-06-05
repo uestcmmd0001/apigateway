@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+
+reference/
+data/issued_virtual_keys.csv
+data/control_plane.db
+data/control_plane.db-*
+
+*.log
+.DS_Store
