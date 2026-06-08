@@ -58,6 +58,16 @@ model_list:
       mode: embedding
       base_model: zhongzhuan/text-embedding-3-small
 
+  - model_name: gpt-5.5
+    litellm_params:
+      model: openai/gpt-5.5
+      api_key: os.environ/ZHONGZHUAN_API_KEY
+      api_base: os.environ/ZHONGZHUAN_API_BASE
+      timeout: 120
+    model_info:
+      mode: chat
+      base_model: zhongzhuan/gpt-5.5
+
 litellm_settings:
   drop_params: true
   telemetry: false
