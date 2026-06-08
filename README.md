@@ -7,7 +7,7 @@
 - 用 LiteLLM Proxy 提供统一 OpenAI-compatible API。
 - 用 LiteLLM virtual key 区分员工、团队、业务系统。
 - 用 Langfuse 记录请求、响应、token、成本、延迟和错误。
-- 用本地控制面完成账号登录、virtual key 发放和员工自助查看。
+- 当前 MVP 直接使用 LiteLLM UI 管理 virtual key，使用 Langfuse 做审计，使用 quota 页面查看用量。
 - 先完成服务端最小闭环，不改 LiteLLM 和 Langfuse 源码。
 
 ## 目录结构
@@ -21,8 +21,6 @@ apigateway/
     litellm_config.yaml
     quota_config.yaml
     hooks/quota_guard.py
-  control-plane/
-    app/main.py
   scripts/
     test_openai_compatible.sh
     run_parallel_tasks.py
@@ -61,14 +59,6 @@ python3 scripts/query_quota_usage.py remaining employee-001
 
 如果要打开强制限额，需要先确认统计准确，然后把 `docker-compose.yml` 中 LiteLLM 的 `QUOTA_ENFORCEMENT_ENABLED` 改成 `"true"`，或把 `config/quota_config.yaml` 里的 `enforcement_enabled` 改成 `true` 并移除环境变量覆盖。
 
-控制面也提供 quota 页面：
-
-```text
-http://localhost:8080/admin/quota
-```
-
-页面会展示今日总览、按模型组统计、按模型统计、按员工统计、当前员工剩余额度和失败请求。
-
 本地 quota 服务也提供网页和 JSON API，供用户或管理界面查询：
 
 ```bash
@@ -105,14 +95,20 @@ http://127.0.0.1:8090/api/summary?caller_id=employee-001
 cp .env.example .env
 ```
 
-2. 修改 `.env`，至少填写：
+2. 修改 `.env`，至少填写或确认：
 
 ```bash
 ZHONGZHUAN_API_KEY=
 ZHONGZHUAN_API_BASE=
+ANTHROPIC_API_KEY=
+ANTHROPIC_API_BASE=
 DASHSCOPE_API_KEY=
 LITELLM_MASTER_KEY=
-CONTROL_PLANE_SESSION_SECRET=
+LITELLM_SALT_KEY=
+LANGFUSE_PUBLIC_KEY=
+LANGFUSE_SECRET_KEY=
+LANGFUSE_HOST=http://langfuse-web:3000
+NEXTAUTH_URL=http://localhost:3000
 LANGFUSE_INIT_PROJECT_PUBLIC_KEY=
 LANGFUSE_INIT_PROJECT_SECRET_KEY=
 LANGFUSE_INIT_USER_EMAIL=
@@ -122,7 +118,7 @@ LANGFUSE_INIT_USER_PASSWORD=
 3. 启动服务：
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
 
 4. 查看服务：
@@ -131,24 +127,33 @@ docker compose up -d --build
 LiteLLM Proxy: http://localhost:4000
 LiteLLM Admin UI: http://localhost:4000/ui
 Langfuse Web: http://localhost:3000
-Local Control Plane: http://localhost:8080
 ```
 
-5. 登录本地控制面：
+5. 启动 quota 页面/API：
+
+```bash
+python3 scripts/serve_quota_ui.py --host 0.0.0.0 --port 8090
+```
+
+本机访问：
 
 ```text
-http://localhost:8080
+http://127.0.0.1:8090
 ```
 
-默认本地账号：
+服务器访问：
 
 ```text
-alice / alice123
+http://服务器IP:8090
 ```
 
-登录后点击“创建 virtual key”，控制面会调用 LiteLLM `/key/generate`，为 `employee-001` 创建绑定的 virtual key。
+6. 在 LiteLLM UI 创建 virtual key：
 
-6. 测试单次调用：
+```text
+http://localhost:4000/ui -> Virtual Keys -> Create Key
+```
+
+7. 测试单次调用：
 
 ```bash
 ./scripts/test_openai_compatible.sh
@@ -160,7 +165,7 @@ alice / alice123
 API_KEY="sk-..." MODEL="company-fast" ./scripts/test_openai_compatible.sh
 ```
 
-7. 测试三个 AI 任务并行：
+8. 测试三个 AI 任务并行：
 
 ```bash
 API_KEY="sk-..." python3 scripts/run_parallel_tasks.py
@@ -216,5 +221,117 @@ docs/身份与VirtualKey固定映射方案.md
 - Langfuse 能看到调用 trace。
 - 能看到 prompt、response、token、成本、延迟、错误。
 - 能用 LiteLLM 限制 key 可访问模型、预算和限流。
-- 本地控制面能登录、生成 virtual key、展示员工身份和后台入口。
+- LiteLLM UI 能生成 virtual key、限制模型权限、查看 key 状态。
 - `run_parallel_tasks.py` 能使用同一个 virtual key 并行完成 3 个 AI 任务。
+
+## 测试服务器部署
+
+当前服务器部署不启用 `control-plane`，因此不占用 `8080`，也不需要构建 `python:3.12-slim` 镜像。
+
+服务器主要端口：
+
+| 端口 | 服务 | 用途 |
+|---|---|---|
+| `4000` | LiteLLM | 网关 API 和 LiteLLM UI |
+| `3000` | Langfuse | trace 和审计后台 |
+| `8090` | quota UI/API | 本地用量统计页面和 JSON API |
+
+员工端配置：
+
+```text
+Codex base_url: http://服务器IP:4000/v1
+Claude Code base_url: http://服务器IP:4000
+api_key: LiteLLM virtual key
+```
+
+组长测试服务器示例：
+
+```text
+SSH: ssh deploy@10.240.13.12
+LiteLLM UI: http://10.240.13.12:4000/ui
+Langfuse: http://10.240.13.12:3000
+Quota UI: http://10.240.13.12:8090
+Codex base_url: http://10.240.13.12:4000/v1
+Claude Code base_url: http://10.240.13.12:4000
+```
+
+服务器 `.env` 中建议使用：
+
+```bash
+NEXTAUTH_URL=http://10.240.13.12:3000
+LANGFUSE_HOST=http://langfuse-web:3000
+```
+
+注意：LiteLLM virtual key 存在 LiteLLM 的 Postgres 数据库里。如果测试服务器是全新数据库，本地创建过的 virtual key 不会自动存在，需要在服务器 LiteLLM UI 重新创建；如果必须沿用本地 key，则需要迁移 LiteLLM Postgres 数据。
+
+### 测试服务器部署步骤
+
+1. 登录服务器：
+
+```bash
+ssh deploy@10.240.13.12
+```
+
+2. 拉取代码：
+
+```bash
+git clone -b 02 https://github.com/uestcmmd0001/apigateway.git
+cd apigateway
+```
+
+如果服务器上已经 clone 过：
+
+```bash
+cd apigateway
+git fetch origin
+git checkout 02
+git pull origin 02
+```
+
+3. 创建服务器 `.env`：
+
+```bash
+cp .env.example .env
+vim .env
+```
+
+重点确认：
+
+```bash
+NEXTAUTH_URL=http://10.240.13.12:3000
+LANGFUSE_HOST=http://langfuse-web:3000
+ZHONGZHUAN_API_KEY=你的中转站key
+ZHONGZHUAN_API_BASE=https://ai.lt4net.org/v1
+ANTHROPIC_API_KEY=你的Claude中转key
+ANTHROPIC_API_BASE=https://ai.lt4net.org/
+DASHSCOPE_API_KEY=你的千问key
+LITELLM_MASTER_KEY=服务器管理员master key
+```
+
+4. 启动 LiteLLM + Langfuse：
+
+```bash
+docker compose up -d
+```
+
+5. 检查服务：
+
+```bash
+docker compose ps
+curl -i http://localhost:4000/health/liveliness
+docker compose logs litellm --tail 80
+```
+
+6. 启动 quota 页面/API：
+
+```bash
+nohup python3 scripts/serve_quota_ui.py --host 0.0.0.0 --port 8090 > quota-ui.log 2>&1 &
+```
+
+7. 打开后台：
+
+```text
+LiteLLM UI: http://10.240.13.12:4000/ui
+Langfuse: http://10.240.13.12:3000
+Quota UI: http://10.240.13.12:8090
+```

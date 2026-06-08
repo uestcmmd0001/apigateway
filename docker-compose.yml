@@ -54,37 +54,6 @@ services:
       timeout: 5s
       retries: 10
 
-  control-plane:
-    build:
-      context: ./control-plane
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      CONTROL_PLANE_DB_PATH: /app/data/control_plane.db
-      QUOTA_DB_PATH: /app/data/quota_usage.sqlite
-      QUOTA_CONFIG_PATH: /app/config/quota_config.yaml
-      LITELLM_BASE_URL: http://litellm:4000
-      LITELLM_PUBLIC_BASE_URL: http://localhost:4000
-      LANGFUSE_PUBLIC_URL: http://localhost:3000
-    volumes:
-      - ./control-plane/app:/app/app:ro
-      - ./data:/app/data
-      - ./config/quota_config.yaml:/app/config/quota_config.yaml:ro
-    ports:
-      - "8080:8080"
-    depends_on:
-      litellm:
-        condition: service_healthy
-    healthcheck:
-      test:
-        - CMD-SHELL
-        - python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')"
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-
   langfuse-worker:
     image: docker.io/langfuse/langfuse-worker:3
     restart: unless-stopped
@@ -200,7 +169,7 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
     ports:
-      - "9090:9000"
+      - "127.0.0.1:9090:9000"
       - "127.0.0.1:9091:9001"
     volumes:
       - langfuse_minio_data:/data
