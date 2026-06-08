@@ -63,6 +63,7 @@ litellm_settings:
   telemetry: false
   request_timeout: 120
   num_retries: 2
+  callbacks: ["hooks.quota_guard.proxy_handler_instance"]
   success_callback: ["langfuse"]
   failure_callback: ["langfuse"]
   langfuse_public_key: os.environ/LANGFUSE_PUBLIC_KEY

@@ -7,6 +7,7 @@ import os
 import secrets
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +15,16 @@ import httpx
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+try:
+    import yaml
+except Exception:
+    yaml = None
+
 
 APP_TITLE = "LLM Gateway Control Plane"
 DB_PATH = Path(os.getenv("CONTROL_PLANE_DB_PATH", "data/control_plane.db"))
+QUOTA_DB_PATH = Path(os.getenv("QUOTA_DB_PATH", "data/quota_usage.sqlite"))
+QUOTA_CONFIG_PATH = Path(os.getenv("QUOTA_CONFIG_PATH", "config/quota_config.yaml"))
 SESSION_SECRET = os.getenv("CONTROL_PLANE_SESSION_SECRET", "change-me-control-plane-session")
 LITELLM_BASE_URL = os.getenv("LITELLM_BASE_URL", "http://localhost:4000").rstrip("/")
 LITELLM_PUBLIC_BASE_URL = os.getenv("LITELLM_PUBLIC_BASE_URL", "http://localhost:4000").rstrip("/")
@@ -126,6 +134,122 @@ def mask_key(value: str | None) -> str:
 
 def parse_models(value: str) -> list[str]:
     return [item.strip() for item in value.replace(";", ",").replace("|", ",").split(",") if item.strip()]
+
+
+def int_cell(value: Any) -> int:
+    return int(value or 0)
+
+
+def fmt_int(value: Any) -> str:
+    return f"{int_cell(value):,}"
+
+
+def quota_db_exists() -> bool:
+    return QUOTA_DB_PATH.exists()
+
+
+def quota_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(QUOTA_DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def quota_query_all(sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+    if not quota_db_exists():
+        return []
+    with quota_db() as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def quota_query_one(sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Row | None:
+    if not quota_db_exists():
+        return None
+    with quota_db() as conn:
+        return conn.execute(sql, params).fetchone()
+
+
+def load_quota_config() -> dict[str, Any]:
+    if not QUOTA_CONFIG_PATH.exists():
+        return {}
+    if yaml is None:
+        return load_quota_config_without_yaml(QUOTA_CONFIG_PATH)
+    with QUOTA_CONFIG_PATH.open("r", encoding="utf-8") as fp:
+        loaded = yaml.safe_load(fp) or {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def load_quota_config_without_yaml(path: Path) -> dict[str, Any]:
+    config: dict[str, Any] = {"groups": {}, "model_groups": {}, "user_group_quotas": {}}
+    section = ""
+    current_group = ""
+    current_user = ""
+    with path.open("r", encoding="utf-8") as fp:
+        for raw_line in fp:
+            if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            line = raw_line.strip()
+            if ":" not in line:
+                continue
+            key, value = [part.strip() for part in line.split(":", 1)]
+            value = value.strip('"')
+            if indent == 0:
+                if value == "":
+                    section = key
+                elif key == "enforcement_enabled":
+                    config[key] = value.lower() == "true"
+                elif key == "default_daily_token_limit":
+                    config[key] = int(value)
+                else:
+                    config[key] = value
+            elif section == "groups":
+                if indent == 2:
+                    current_group = key
+                    config["groups"][current_group] = {}
+                elif indent == 4 and current_group:
+                    config["groups"][current_group][key] = int(value)
+            elif section == "model_groups" and indent == 2:
+                config["model_groups"][key] = value
+            elif section == "user_group_quotas":
+                if indent == 2:
+                    current_user = key
+                    config["user_group_quotas"][current_user] = {}
+                elif indent == 4 and current_user:
+                    config["user_group_quotas"][current_user][key] = int(value)
+    return config
+
+
+def quota_today(config: dict[str, Any]) -> str:
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo(str(config.get("timezone") or "Asia/Shanghai"))).date().isoformat()
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+
+
+def quota_daily_limit(config: dict[str, Any], caller_id: str, model_group: str) -> int | None:
+    user_group_quotas = config.get("user_group_quotas") or {}
+    if isinstance(user_group_quotas, dict):
+        user_limits = user_group_quotas.get(caller_id) or {}
+        if isinstance(user_limits, dict) and model_group in user_limits:
+            return int(user_limits[model_group])
+
+    groups = config.get("groups") or {}
+    if isinstance(groups, dict):
+        group_config = groups.get(model_group) or {}
+        if isinstance(group_config, dict) and "daily_token_limit" in group_config:
+            return int(group_config["daily_token_limit"])
+
+    if "default_daily_token_limit" in config:
+        return int(config["default_daily_token_limit"])
+    return None
+
+
+def progress_width(used: int, limit: int | None) -> int:
+    if not limit:
+        return 0
+    return max(0, min(100, round((used / limit) * 100)))
 
 
 def seed_users() -> None:
@@ -333,6 +457,23 @@ def page(title: str, body: str) -> HTMLResponse:
       font-size: 13px;
     }}
     .error {{ color: var(--danger); }}
+    .metric {{ display: grid; gap: 4px; }}
+    .metric strong {{ font-size: 24px; line-height: 1.2; }}
+    .bar {{
+      height: 8px;
+      width: 100%;
+      border-radius: 999px;
+      background: #e2e8f0;
+      overflow: hidden;
+    }}
+    .bar > span {{
+      display: block;
+      height: 100%;
+      width: 0;
+      background: var(--accent);
+    }}
+    .table-wrap {{ overflow-x: auto; }}
+    .nav {{ margin-top: 10px; }}
     table {{ width: 100%; border-collapse: collapse; }}
     th, td {{ padding: 10px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }}
     th {{ font-size: 13px; color: var(--muted); font-weight: 600; }}
@@ -585,6 +726,7 @@ def dashboard(request: Request, notice: str = "", error: str = "") -> HTMLRespon
     <p class="row">
       <a class="button" href="{html.escape(LITELLM_PUBLIC_BASE_URL)}/ui" target="_blank">LiteLLM UI</a>
       <a class="button secondary" href="{html.escape(LANGFUSE_PUBLIC_URL)}" target="_blank">Langfuse</a>
+      <a class="button light" href="/admin/quota">Quota 用量</a>
     </p>
   </div>
 </section>
@@ -598,6 +740,260 @@ def dashboard(request: Request, notice: str = "", error: str = "") -> HTMLRespon
 </section>
 """
     return page("LLM Gateway 控制面", body)
+
+
+@app.get("/admin/quota")
+def quota_admin(request: Request, day: str = "") -> HTMLResponse | RedirectResponse:
+    user = current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=303)
+
+    config = load_quota_config()
+    selected_day = day.strip() or quota_today(config)
+    db_message = ""
+    if not quota_db_exists():
+        db_message = f"""
+<section class="panel">
+  <h2>暂无 quota 数据</h2>
+  <p class="muted">还没有找到 <span class="mono">{html.escape(str(QUOTA_DB_PATH))}</span>。先重启 LiteLLM 并调用一次模型，hook 会自动生成 usage 表。</p>
+</section>
+"""
+
+    total = quota_query_one(
+        """
+        select count(*) as requests,
+               coalesce(sum(prompt_tokens), 0) as prompt_tokens,
+               coalesce(sum(completion_tokens), 0) as completion_tokens,
+               coalesce(sum(total_tokens), 0) as total_tokens,
+               coalesce(sum(case when status = 'failure' then 1 else 0 end), 0) as failures
+          from quota_usage_events
+         where day = ?
+        """,
+        (selected_day,),
+    )
+    total_requests = int_cell(total["requests"] if total else 0)
+    total_tokens = int_cell(total["total_tokens"] if total else 0)
+    total_failures = int_cell(total["failures"] if total else 0)
+    success_requests = max(0, total_requests - total_failures)
+
+    group_rows = quota_query_all(
+        """
+        select model_group,
+               count(*) as requests,
+               coalesce(sum(prompt_tokens), 0) as prompt_tokens,
+               coalesce(sum(completion_tokens), 0) as completion_tokens,
+               coalesce(sum(total_tokens), 0) as total_tokens,
+               coalesce(sum(case when status = 'failure' then 1 else 0 end), 0) as failures
+          from quota_usage_events
+         where day = ?
+         group by model_group
+         order by total_tokens desc, requests desc
+        """,
+        (selected_day,),
+    )
+    model_rows = quota_query_all(
+        """
+        select model,
+               model_group,
+               count(*) as requests,
+               coalesce(sum(prompt_tokens), 0) as prompt_tokens,
+               coalesce(sum(completion_tokens), 0) as completion_tokens,
+               coalesce(sum(total_tokens), 0) as total_tokens,
+               coalesce(sum(case when status = 'failure' then 1 else 0 end), 0) as failures
+          from quota_usage_events
+         where day = ?
+         group by model, model_group
+         order by total_tokens desc, requests desc
+        """,
+        (selected_day,),
+    )
+    user_rows = quota_query_all(
+        """
+        select caller_id,
+               count(*) as requests,
+               coalesce(sum(prompt_tokens), 0) as prompt_tokens,
+               coalesce(sum(completion_tokens), 0) as completion_tokens,
+               coalesce(sum(total_tokens), 0) as total_tokens,
+               coalesce(sum(case when status = 'failure' then 1 else 0 end), 0) as failures
+          from quota_usage_events
+         where day = ?
+         group by caller_id
+         order by total_tokens desc, requests desc
+        """,
+        (selected_day,),
+    )
+    failure_rows = quota_query_all(
+        """
+        select created_at, caller_id, model, model_group, error
+          from quota_usage_events
+         where day = ? and status = 'failure'
+         order by id desc
+         limit 20
+        """,
+        (selected_day,),
+    )
+
+    config_groups = config.get("groups") or {}
+    configured_group_names = list(config_groups.keys()) if isinstance(config_groups, dict) else []
+    seen_group_names = [row["model_group"] for row in group_rows]
+    group_names = sorted(set(configured_group_names + seen_group_names))
+
+    remaining_rows = []
+    for group_name in group_names:
+        used_row = quota_query_one(
+            """
+            select coalesce(sum(total_tokens), 0) as total_tokens
+              from quota_usage_events
+             where day = ? and caller_id = ? and model_group = ? and status = 'success'
+            """,
+            (selected_day, user["employee_id"], group_name),
+        )
+        used = int_cell(used_row["total_tokens"] if used_row else 0)
+        limit = quota_daily_limit(config, user["employee_id"], group_name)
+        remaining = "" if limit is None else fmt_int(max(0, limit - used))
+        width = progress_width(used, limit)
+        remaining_rows.append(
+            f"""
+<tr>
+  <td><span class="mono">{html.escape(group_name)}</span></td>
+  <td>{fmt_int(used)}</td>
+  <td>{"" if limit is None else fmt_int(limit)}</td>
+  <td>{remaining}</td>
+  <td style="min-width: 160px;"><div class="bar"><span style="width: {width}%;"></span></div></td>
+</tr>
+"""
+        )
+
+    def empty_row(colspan: int) -> str:
+        return f'<tr><td colspan="{colspan}" class="muted">暂无数据</td></tr>'
+
+    group_table_rows = "".join(
+        f"""
+<tr>
+  <td><span class="mono">{html.escape(row["model_group"])}</span></td>
+  <td>{fmt_int(row["requests"])}</td>
+  <td>{fmt_int(row["prompt_tokens"])}</td>
+  <td>{fmt_int(row["completion_tokens"])}</td>
+  <td>{fmt_int(row["total_tokens"])}</td>
+  <td>{fmt_int(row["failures"])}</td>
+</tr>
+"""
+        for row in group_rows
+    ) or empty_row(6)
+    model_table_rows = "".join(
+        f"""
+<tr>
+  <td><span class="mono">{html.escape(row["model"])}</span></td>
+  <td><span class="mono">{html.escape(row["model_group"])}</span></td>
+  <td>{fmt_int(row["requests"])}</td>
+  <td>{fmt_int(row["prompt_tokens"])}</td>
+  <td>{fmt_int(row["completion_tokens"])}</td>
+  <td>{fmt_int(row["total_tokens"])}</td>
+  <td>{fmt_int(row["failures"])}</td>
+</tr>
+"""
+        for row in model_rows
+    ) or empty_row(7)
+    user_table_rows = "".join(
+        f"""
+<tr>
+  <td><span class="mono">{html.escape(row["caller_id"])}</span></td>
+  <td>{fmt_int(row["requests"])}</td>
+  <td>{fmt_int(row["prompt_tokens"])}</td>
+  <td>{fmt_int(row["completion_tokens"])}</td>
+  <td>{fmt_int(row["total_tokens"])}</td>
+  <td>{fmt_int(row["failures"])}</td>
+</tr>
+"""
+        for row in user_rows
+    ) or empty_row(6)
+    failure_table_rows = "".join(
+        f"""
+<tr>
+  <td>{html.escape(row["created_at"])}</td>
+  <td><span class="mono">{html.escape(row["caller_id"])}</span></td>
+  <td><span class="mono">{html.escape(row["model"])}</span></td>
+  <td><span class="mono">{html.escape(row["model_group"])}</span></td>
+  <td>{html.escape(row["error"] or "")}</td>
+</tr>
+"""
+        for row in failure_rows
+    ) or empty_row(5)
+
+    body = f"""
+<header>
+  <div>
+    <h1>Quota 用量监控</h1>
+    <p class="muted">按模型、模型组和员工查看今日 token 使用情况。当前登录：<span class="mono">{html.escape(user["employee_id"])}</span></p>
+    <p class="nav row">
+      <a class="button light" href="/dashboard">返回控制面</a>
+      <a class="button" href="{html.escape(LITELLM_PUBLIC_BASE_URL)}/ui" target="_blank">LiteLLM UI</a>
+      <a class="button secondary" href="{html.escape(LANGFUSE_PUBLIC_URL)}" target="_blank">Langfuse</a>
+    </p>
+  </div>
+  <form method="post" action="/logout"><button class="secondary" type="submit">退出</button></form>
+</header>
+<section class="panel">
+  <form class="row" method="get" action="/admin/quota">
+    <label for="day" style="margin: 0;">日期</label>
+    <input id="day" name="day" value="{html.escape(selected_day)}" style="max-width: 180px;">
+    <button type="submit">查看</button>
+  </form>
+</section>
+{db_message}
+<section class="grid">
+  <div class="panel metric"><span class="muted">请求总数</span><strong>{fmt_int(total_requests)}</strong></div>
+  <div class="panel metric"><span class="muted">成功请求</span><strong>{fmt_int(success_requests)}</strong></div>
+  <div class="panel metric"><span class="muted">总 token</span><strong>{fmt_int(total_tokens)}</strong></div>
+  <div class="panel metric"><span class="muted">失败请求</span><strong>{fmt_int(total_failures)}</strong></div>
+</section>
+<section class="panel">
+  <h2>当前员工剩余额度</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>模型组</th><th>已用 token</th><th>每日限额</th><th>剩余 token</th><th>使用进度</th></tr></thead>
+      <tbody>{"".join(remaining_rows) or empty_row(5)}</tbody>
+    </table>
+  </div>
+</section>
+<section class="panel">
+  <h2>按模型组统计</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>模型组</th><th>请求数</th><th>Prompt</th><th>Completion</th><th>Total</th><th>失败</th></tr></thead>
+      <tbody>{group_table_rows}</tbody>
+    </table>
+  </div>
+</section>
+<section class="panel">
+  <h2>按模型统计</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>模型</th><th>模型组</th><th>请求数</th><th>Prompt</th><th>Completion</th><th>Total</th><th>失败</th></tr></thead>
+      <tbody>{model_table_rows}</tbody>
+    </table>
+  </div>
+</section>
+<section class="panel">
+  <h2>按员工统计</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>调用方</th><th>请求数</th><th>Prompt</th><th>Completion</th><th>Total</th><th>失败</th></tr></thead>
+      <tbody>{user_table_rows}</tbody>
+    </table>
+  </div>
+</section>
+<section class="panel">
+  <h2>失败请求</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>时间</th><th>调用方</th><th>模型</th><th>模型组</th><th>错误</th></tr></thead>
+      <tbody>{failure_table_rows}</tbody>
+    </table>
+  </div>
+</section>
+"""
+    return page("Quota 用量监控", body)
 
 
 @app.get("/api/me")

@@ -6,6 +6,8 @@ reference/
 data/issued_virtual_keys.csv
 data/control_plane.db
 data/control_plane.db-*
+data/quota_usage.sqlite
+data/quota_usage.sqlite-*
 
 *.log
 .DS_Store

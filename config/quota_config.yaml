@@ -1,0 +1,26 @@
+enforcement_enabled: false
+timezone: Asia/Shanghai
+default_daily_token_limit: 1000000
+
+groups:
+  local:
+    daily_token_limit: 10000000
+  domestic:
+    daily_token_limit: 3000000
+  foreign:
+    daily_token_limit: 500000
+
+model_groups:
+  company-fast: foreign
+  company-smart: foreign
+  claude-sonnet: foreign
+  qwen-plus: domestic
+  deepseek-chat: domestic
+  company-embedding: foreign
+
+user_group_quotas:
+  employee-001:
+    local: 10000000
+    domestic: 3000000
+    foreign: 500000
+

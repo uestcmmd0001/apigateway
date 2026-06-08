@@ -13,8 +13,14 @@ services:
       STORE_MODEL_IN_DB: "True"
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
+      QUOTA_CONFIG_PATH: /app/config/quota_config.yaml
+      QUOTA_DB_PATH: /app/data/quota_usage.sqlite
+      QUOTA_ENFORCEMENT_ENABLED: "false"
     volumes:
       - ./config/litellm_config.yaml:/app/config/litellm_config.yaml:ro
+      - ./config/quota_config.yaml:/app/config/quota_config.yaml:ro
+      - ./config/hooks:/app/config/hooks:ro
+      - ./data:/app/data
     ports:
       - "4000:4000"
     depends_on:
@@ -56,11 +62,15 @@ services:
       - .env
     environment:
       CONTROL_PLANE_DB_PATH: /app/data/control_plane.db
+      QUOTA_DB_PATH: /app/data/quota_usage.sqlite
+      QUOTA_CONFIG_PATH: /app/config/quota_config.yaml
       LITELLM_BASE_URL: http://litellm:4000
       LITELLM_PUBLIC_BASE_URL: http://localhost:4000
       LANGFUSE_PUBLIC_URL: http://localhost:3000
     volumes:
+      - ./control-plane/app:/app/app:ro
       - ./data:/app/data
+      - ./config/quota_config.yaml:/app/config/quota_config.yaml:ro
     ports:
       - "8080:8080"
     depends_on:

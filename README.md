@@ -19,11 +19,15 @@ apigateway/
   .env.example
   config/
     litellm_config.yaml
+    quota_config.yaml
+    hooks/quota_guard.py
   control-plane/
     app/main.py
   scripts/
     test_openai_compatible.sh
     run_parallel_tasks.py
+    query_quota_usage.py
+    serve_quota_ui.py
     create_virtual_keys.md
   docs/
     源码对齐说明.md
@@ -36,6 +40,62 @@ apigateway/
 ```
 
 `reference/` 只作为源码阅读参考，不作为运行时依赖。
+
+## P1 模型分组与 token 统计
+
+当前第一版 quota hook 默认只统计，不拦截请求。配置在 `config/quota_config.yaml`：
+
+- `model_groups`：把 LiteLLM 模型别名映射到 `local`、`domestic`、`foreign` 等模型组。
+- `groups.*.daily_token_limit`：每个模型组的默认每日 token 限额。
+- `user_group_quotas`：给特定员工或调用方覆盖模型组限额。
+- `enforcement_enabled`：设为 `true` 后，hook 会在请求前检查今日额度并对超限请求返回 429。
+
+重启 LiteLLM 后，调用会写入 `data/quota_usage.sqlite`。常用查询命令：
+
+```bash
+python3 scripts/query_quota_usage.py models
+python3 scripts/query_quota_usage.py groups
+python3 scripts/query_quota_usage.py users
+python3 scripts/query_quota_usage.py remaining employee-001
+```
+
+如果要打开强制限额，需要先确认统计准确，然后把 `docker-compose.yml` 中 LiteLLM 的 `QUOTA_ENFORCEMENT_ENABLED` 改成 `"true"`，或把 `config/quota_config.yaml` 里的 `enforcement_enabled` 改成 `true` 并移除环境变量覆盖。
+
+控制面也提供 quota 页面：
+
+```text
+http://localhost:8080/admin/quota
+```
+
+页面会展示今日总览、按模型组统计、按模型统计、按员工统计、当前员工剩余额度和失败请求。
+
+本地 quota 服务也提供网页和 JSON API，供用户或管理界面查询：
+
+```bash
+python3 scripts/serve_quota_ui.py
+```
+
+网页：
+
+```text
+http://127.0.0.1:8090
+```
+
+JSON API：
+
+```text
+http://127.0.0.1:8090/api/summary?caller_id=employee-001
+```
+
+## 编程工具接入
+
+后续不再维护自研 VSCode 插件。AI 编程入口优先使用 Claude Code、Codex 等原生工具：
+
+- base URL 指向 LiteLLM 网关：`http://localhost:4000/v1`
+- API key 使用 LiteLLM virtual key。
+- 模型使用 LiteLLM 暴露的别名，例如 `company-fast`、`company-smart`、`qwen-plus`、`claude-sonnet`。
+
+使用量、剩余额度和审计信息保留在 quota 页面、LiteLLM UI 和 Langfuse 中查看。
 
 ## 快速启动
 
